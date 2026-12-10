@@ -12,50 +12,42 @@
 
 export const LOG = "[ZenTabWand]";
 
-// Build tag — mirrors theme.json's `version` for shipped releases, and gets a
-// `+tag.N` suffix for in-progress iterative builds so the Browser Console
-// reveals which build is actually running (vs. a stale module cache).
-export const BUILD_VERSION = "1.0.2";
+// +tag.N suffix (dev builds only) flags a stale module-cache load in the Browser Console.
+export const BUILD_VERSION = "1.0.7";
 
 export const CONFIG = {
-  // Init polling — wait for gBrowser/gZenWorkspaces/separator to appear at startup.
   MAX_INIT_CHECKS: 50,
   INIT_CHECK_INTERVAL: 100,
 
-  // Settings dialog inject polling — Sine's loadPrefs() is async, the dialog is added
-  // to the DOM before its content is populated.
+  // Sine's loadPrefs() is async — the dialog is added to the DOM before its content is populated.
   INJECT_POLL_INTERVAL_MS: 100,
   INJECT_MAX_POLL_ATTEMPTS: 30,
 
-  // Toolbar wand button: how long the click animation runs.
   WIGGLE_DURATION_MS: 600,
 
-  // Hex-color application derives lighter "invert" / "pale" variants by mixing
-  // the user's hex with white. Lower = lighter result.
+  // Lower = lighter invert/pale variant when mixing the user's hex with white.
   HEX_INVERT_MIX_PERCENT: 55,
   HEX_PALE_MIX_PERCENT: 20,
 
-  // DOM ids + pref names — keep in sync with userChrome.css, preferences.json, and
-  // the Sine mod entry in mods.json.
+  // Keep in sync with userChrome.css, preferences.json, and the Sine mod entry in mods.json.
   BUTTON_ID: "tab-wand-button",
   COMMAND_ID: "cmd_zenAutoOrganize",
   MOD_ID: "zen-tab-wand",
 
   RULES_PREF: "extensions.zen-auto-organize.rules-json",
   SKIP_DOMAINS_PREF: "extensions.zen-auto-organize.skip-domains-json",
-  // Set of tab-group LABELS currently collapsed. JSON-encoded string array.
-  // Updated on every collapse-toggle; re-applied on every TabGroupCreate so
-  // session restore preserves collapsed/expanded state across browser
-  // restarts (Zen's own session save loses the `collapsed` attribute).
+  CUSTOM_ICONS_PREF: "extensions.zen-auto-organize.custom-icons-json",
+  // Re-applied on every TabGroupCreate: Zen's own session save loses the `collapsed` attribute.
   COLLAPSED_GROUPS_PREF: "extensions.zen-auto-organize.collapsed-groups-json",
   MINIMAL_STYLE_PREF: "extensions.zen-auto-organize.minimal-style",
   STRICT_RULES_PREF: "extensions.zen-auto-organize.strict-rules",
+  SORT_BY_RULE_ORDER_PREF: "extensions.zen-auto-organize.sort-by-rule-order",
+  MATCH_MODE_PREF: "extensions.zen-auto-organize.match-mode",
+  GRADIENT_STYLE_PREF: "extensions.zen-auto-organize.gradient-style",
 
-  // AI Sorting (Pass 2). Engine governed by AI_ENGINE_PREF:
-  //   "off"    — no AI pass
-  //   "local"  — Firefox's bundled ML engine (modules/ai.mjs), existing-groups only
-  //   "ollama" — local Ollama daemon (modules/ollama.mjs), existing + new groups
+  // AI_ENGINE_PREF values: "off" | "local" (modules/ai.mjs) | "ollama" (modules/ollama.mjs).
   AI_ENGINE_PREF: "extensions.zen-auto-organize.ai-engine",
+  AI_TITLE_LEARNING_PREF: "extensions.zen-auto-organize.ai-title-learning",
   AI_EXISTING_BEHAVIOR_PREF: "extensions.zen-auto-organize.ai-existing-behavior",
   AI_NEW_GROUP_BEHAVIOR_PREF: "extensions.zen-auto-organize.ai-new-group-behavior",
   AI_OLLAMA_HOST_PREF: "extensions.zen-auto-organize.ai-ollama-host",
@@ -64,58 +56,70 @@ export const CONFIG = {
   AI_DEEPSEEK_BASE_URL_PREF: "extensions.zen-auto-organize.ai-deepseek-base-url",
   AI_DEEPSEEK_API_KEY_PREF: "extensions.zen-auto-organize.ai-deepseek-api-key",
   AI_DEEPSEEK_MODEL_PREF: "extensions.zen-auto-organize.ai-deepseek-model",
-  // One-shot flags: set true after the user dismisses the first-time AI
-  // engine resource-warning modal. Each engine has its own acknowledgement.
+  // Each AI engine gets its own one-shot resource-warning-modal acknowledgement.
   OLLAMA_ACKNOWLEDGED_PREF: "extensions.zen-auto-organize.ollama-acknowledged",
   LOCAL_ACKNOWLEDGED_PREF: "extensions.zen-auto-organize.local-acknowledged",
   DEEPSEEK_ACKNOWLEDGED_PREF: "extensions.zen-auto-organize.deepseek-acknowledged",
   AI_OLLAMA_HOST_DEFAULT: "http://localhost:11434",
   AI_OLLAMA_MODEL_DEFAULT: "qwen2.5:1.5b",
   AI_DEEPSEEK_BASE_URL_DEFAULT: "https://api.deepseek.com",
-  AI_DEEPSEEK_MODEL_DEFAULT: "deepseek-v4-flash",
+  AI_DEEPSEEK_MODEL_DEFAULT: "deepseek-flash",
 
-  // Local-AI thresholds. The smart-tab-embedding model's similarity scores are
-  // compressed into a narrow band — correct picks land around 0.25-0.45 raw —
-  // so 0.65 (with the 0.10 boost giving effective raw of 0.55) acts as a
-  // deliberately strict high-precision filter. Rules do the heavy lifting;
-  // local AI only fires on slam dunks.
-  AI_EXISTING_GROUP_THRESHOLD: 0.65,    // min (raw + boost) cosine sim for "tab belongs to existing group"
-  AI_EXISTING_GROUP_BOOST: 0.10,        // added to existing-group sim
-  AI_EMBEDDING_BATCH_SIZE: 5,           // tabs per parallel embedding batch (small-workspace default)
+  // The smart-tab-embedding model compresses similarity scores into a narrow band —
+  // correct picks land around 0.25-0.45 raw — so 0.65 (0.55 raw + 0.10 boost) is a
+  // deliberately strict filter; rules do the heavy lifting, local AI only fires on slam dunks.
+  AI_EXISTING_GROUP_THRESHOLD: 0.65,
+  AI_EXISTING_GROUP_BOOST: 0.10,
+  AI_EMBEDDING_BATCH_SIZE: 5,
+  // Looser than AI_EXISTING_GROUP_THRESHOLD: these tabs already failed that strict bar,
+  // so this is "loosely on the same topic" rather than "slam dunk" (TIDY_FUSION, ai.mjs clusterEmbeddings).
+  TIDY_LOW: 0.45,
+  // Looser than TIDY_LOW so a raw cluster that failed the first pass (or a lone tab) gets a
+  // second, looser chance to merge (modules/dedupe.mjs mergeSimilarClusters). Kept distinct from
+  // FRESH_MERGE_THRESHOLD (ai.mjs) and NAME_COLLISION_MERGE_THRESHOLD below so tuning one never
+  // silently moves the others.
+  TIDY_MERGE_THRESHOLD: 0.35,
 
-  // Local-AI chunking. When the count of unmatched tabs to embed exceeds the
-  // chunking threshold, the engine switches to a more conservative pipeline:
-  //   - Hostname dedupe: only one tab per unique hostname is embedded; the
-  //     resulting embedding is reused for all siblings on the same domain.
-  //   - Yield between batches: `await setTimeout(0)` after each batch keeps
-  //     the event loop alive so the browser doesn't freeze.
-  // Together these keep the AI pass responsive on very large workspaces.
-  AI_LOCAL_CHUNK_THRESHOLD: 75,         // unmatched count above which chunking + dedupe kicks in
+  // Must stay below both FRESH_MERGE_THRESHOLD and TIDY_MERGE_THRESHOLD: this check runs on the
+  // same centroids those merge passes already declined to merge, so an equal-or-higher bar would
+  // make this merge branch dead code. A literal name collision is corroborating evidence beyond
+  // content similarity, so a looser bar than either upstream pass is justified — gated by
+  // dedupe.mjs's etld1FamilyOverlap to avoid merging unrelated groups that coincidentally land on
+  // the same generic name.
+  NAME_COLLISION_MERGE_THRESHOLD: 0.30,
+
+  // Above this many unmatched tabs: dedupe embeddings by hostname (one embed call per unique
+  // domain) and yield between batches so the browser doesn't freeze.
+  AI_LOCAL_CHUNK_THRESHOLD: 75,
   AI_LOCAL_BATCH_SIZE_PREF: "extensions.zen-auto-organize.ai-local-batch-size",
-  AI_LOCAL_BATCH_SIZE_DEFAULT: 30,      // pref default; user-overridable
-  AI_LOCAL_CONFIRM_THRESHOLD: 500,      // unmatched count above which a confirmation modal is shown before Pass 2
+  AI_LOCAL_BATCH_SIZE_DEFAULT: 30,
+  AI_LOCAL_CONFIRM_THRESHOLD: 500,
 
-  // chrome:// URLs served by Sine from this mod's directory.
   RULES_URL: "chrome://sine/content/zen-tab-wand/rules.json",
   CSS_URL: "chrome://sine/content/zen-tab-wand/userChrome.css",
+  DONATE_URL: "https://paypal.me/tangysalmon",
 
-  // Color picker popover: gap (px) between the popover and its swatch anchor.
   POPOVER_GAP_PX: 8,
 };
 
-// Zen uses U+200B (zero-width space) as the `label` attribute placeholder for a
-// brand-new "Create tab group" that the user hasn't named yet. It's invisible in
-// the source so we name it.
+// Zen uses U+200B (zero-width space) as the `label` placeholder for an unnamed tab
+// group — invisible in source, so it's named here.
 export const ZEN_UNSET_LABEL = "​";
 export const isUnsetLabel = (label) => !label || label === ZEN_UNSET_LABEL;
 
+// Zen renders ungrouped/nested split views as `<tab-group split-view-group="true">`.
+// Folder-group lookups must exclude those so Pass 1 / dissolve / consolidate never
+// treat a split view as a named group folder.
+export const FOLDER_GROUP_SELECTOR = "tab-group:not([split-view-group])";
+export const closestFolderGroup = (el) => el?.closest?.(FOLDER_GROUP_SELECTOR) || null;
+
 // Fallback rules if rules.json is missing or malformed AND the Sine pref is unset.
+// This fork starts with no rules; groups come from the user's own rules or the AI.
 export const DEFAULT_RULES = [];
 
-// Zen's named tab-group palette. Storing the *name* lets Zen handle light/dark variants
-// via its native --tab-group-color-{name}* CSS variables. The hex column is the picker's
-// fallback for rendering swatches in about:preferences (where Zen's chrome CSS vars
-// aren't defined); we'll override it at runtime with the live theme color (see color-picker.mjs).
+// Storing the color *name* (not hex) lets Zen handle light/dark variants via its native
+// --tab-group-color-{name}* CSS vars; hex is only a fallback swatch for about:preferences,
+// where those vars aren't defined (see color-picker.mjs for the runtime override).
 export const PRESET_COLORS = [
   { name: "blue",   hex: "#77A1E6" },
   { name: "purple", hex: "#E7AEFC" },
@@ -131,19 +135,26 @@ export const PRESET_COLORS = [
 export const ZEN_COLOR_NAMES = new Set(PRESET_COLORS.map((c) => c.name));
 export const HEX_BY_NAME = new Map(PRESET_COLORS.map((c) => [c.name, c.hex]));
 
+export const GRADIENT_STYLES = {
+  "left-right": (a, b) => `linear-gradient(90deg, ${a}, ${b})`,
+  "right-left": (a, b) => `linear-gradient(270deg, ${a}, ${b})`,
+  "top-bottom": (a, b) => `linear-gradient(180deg, ${a}, ${b})`,
+  "bottom-top": (a, b) => `linear-gradient(0deg, ${a}, ${b})`,
+  "diagonal-down": (a, b) => `linear-gradient(135deg, ${a}, ${b})`,
+  "diagonal-up": (a, b) => `linear-gradient(45deg, ${a}, ${b})`,
+  "radial": (a, b) => `radial-gradient(circle at center, ${a}, ${b})`,
+};
+export const DEFAULT_GRADIENT_STYLE = "left-right";
+
 export const isValidHex = (s) => typeof s === "string" && /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(s);
 export const isZenColorName = (s) => typeof s === "string" && ZEN_COLOR_NAMES.has(s);
 
-// Background CSS for a swatch showing a named Zen color. Use the live var if defined
-// (browser scope), fall back to our hex (preferences scope).
+// Falls back to our hex only when the live Zen CSS var isn't defined (e.g. preferences scope).
 export const bgForName = (name) =>
   `var(--tab-group-color-${name}, ${HEX_BY_NAME.get(name) || "transparent"})`;
 
-// HTML namespace for createElementNS. Needed in about:preferences (XUL-rooted document)
-// so dynamically-created elements don't inherit chrome theming.
+// about:preferences is a XUL-rooted document; elements need this namespace to avoid inheriting chrome theming.
 export const HTML_NS = "http://www.w3.org/1999/xhtml";
-// Optional opts: { class, text } — convenience for common cases. Callers that
-// need more (attributes, multiple children) can mutate the returned element.
 export const h = (tag, opts) => {
   const el = document.createElementNS(HTML_NS, tag);
   if (opts?.class) el.className = opts.class;

@@ -22,7 +22,7 @@
   "ai": "yes",
   "origin": "store",
   "no-updates": true,
-  "version": "1.0.2",
+  "version": "1.0.7",
   "preferences": "preferences.json",
   "tags": [
     "Tabs",
@@ -32,6 +32,6 @@
     "Ollama"
   ],
   "createdAt": "2026-05-15",
-  "updatedAt": "2026-06-01",
+  "updatedAt": "2026-12-07",
   "fork": ["zen"]
 }

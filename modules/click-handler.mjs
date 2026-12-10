@@ -1,12 +1,13 @@
 // Zen Tab Wand — tidy-button click orchestrator.
 // Sequences: wiggle → consolidate → load rules → dissolve stale → enumerate tabs
-//            → Pass 1 → apply → ungrouped-to-top → sync colors.
+//            → Pass 1 → apply → optional Pass 2 → ungrouped-to-top → rule-order sort → sync colors.
 
-import { CONFIG, LOG, BUILD_VERSION } from "./config.mjs";
+import { CONFIG, FOLDER_GROUP_SELECTOR, LOG, BUILD_VERSION, closestFolderGroup } from "./config.mjs";
 // (CONFIG is used inside the click pipeline for thresholds, pref names, and DOM ids.)
-import { loadRules, readSkipDomainsPref, isMinimalStyle, isStrictRulesEnforced, getAIEngine, getOllamaHost, getOllamaModel, getDeepSeekBaseUrl, getDeepSeekApiKey, getDeepSeekModel, getAINewGroupBehavior, getAIExistingBehavior } from "./rules.mjs";
+import { loadRules, readSkipDomainsPref, isMinimalStyle, isStrictRulesEnforced, isRuleOrderSortEnabled, getAIEngine, getOllamaHost, getOllamaModel, getDeepSeekBaseUrl, getDeepSeekApiKey, getDeepSeekModel, getAINewGroupBehavior, getAIExistingBehavior, getAITitleLearning } from "./rules.mjs";
 import { getEligibleTabs } from "./tabs.mjs";
 import {
+  applyRuleOrdering,
   consolidateDuplicateGroups,
   dissolveStaleGroups,
   dissolveEmptyGroups,
@@ -16,7 +17,7 @@ import {
 } from "./groups.mjs";
 import { runPass1, applyPass1, matchesDomain } from "./pass1.mjs";
 import { runPass2, runPass2Fresh, applyPass2 } from "./ai.mjs";
-import { checkOllamaReady, reportOllamaError, normalizeOllamaHost, runPass2Ollama, runPass2OllamaFresh, classifyExistingGroupsBatch } from "./ollama.mjs";
+import { checkOllamaReady, reportOllamaError, normalizeOllamaHost, runPass2Ollama, runPass2OllamaFresh, classifyExistingGroupsBatch, proposeTitleTermPatches } from "./ollama.mjs";
 import { checkDeepSeekReady, reportDeepSeekError, normalizeDeepSeekBaseUrl, runPass2DeepSeek, runPass2DeepSeekFresh, classifyExistingGroupsDeepSeekBatch } from "./deepseek.mjs";
 import { showPreviewModal } from "./preview-modal.mjs";
 
@@ -26,6 +27,19 @@ console.log(`${LOG} click-handler.mjs loaded — v${BUILD_VERSION}`);
 
 const getTidyButton = () =>
   window.gZenWorkspaces?.activeWorkspaceElement?.querySelector(`#${CONFIG.BUTTON_ID}`) || null;
+
+const buildTitleAuditGroups = (tabs, rules) => {
+  const ruleNameByLower = new Map(rules.map((r) => [String(r.name || "").toLocaleLowerCase(), r.name]));
+  const byName = new Map();
+  for (const tab of tabs || []) {
+    const currentName = closestFolderGroup(tab._tab)?.getAttribute("label") || tab.currentGroup || "";
+    const ruleName = ruleNameByLower.get(String(currentName).toLocaleLowerCase());
+    if (!ruleName) continue;
+    if (!byName.has(ruleName)) byName.set(ruleName, { name: ruleName, tabs: [] });
+    byName.get(ruleName).tabs.push(tab);
+  }
+  return [...byName.values()].filter((g) => g.tabs.length > 0);
+};
 
 const wiggleButton = () => {
   try {
@@ -66,6 +80,51 @@ const actionFor = (currentGroup, targetGroup) => {
   if (targetGroup === currentGroup) return "stay";
   if (currentGroup) return "move";          // tab is in a different group
   return "group";                           // tab is currently ungrouped
+};
+
+// Stickiness for rule-considering modes: don't let the AI pull a tab OUT of
+// a user-organized group INTO a brand-new AI-invented category. Reclassifying
+// into an EXISTING group (assignedToExisting) is still allowed — that's the
+// wand correcting wrong placement. Fresh / identify-only opt out of this by
+// design (those modes are full re-orgs), so callers only apply this to plain
+// runPass2 / runPass2Ollama results, never runPass2Fresh / runPass2OllamaFresh.
+// Applies regardless of which engine produced newGroups — TIDY_FUSION means
+// the local engine can invent new groups too now, so this can no longer be
+// Ollama-only.
+const applyStickiness = (pass2) => {
+  if (!pass2.newGroups?.length) return;
+  const displaced = [];
+  for (const g of pass2.newGroups) {
+    const stays = [];
+    for (const t of g.tabs) {
+      if (t.currentGroup) displaced.push(t);
+      else stays.push(t);
+    }
+    g.tabs = stays;
+  }
+  pass2.newGroups = pass2.newGroups.filter((g) => g.tabs.length > 0);
+  if (displaced.length > 0) {
+    console.log(
+      `${LOG} stickiness: kept ${displaced.length} already-grouped tab(s) in place rather than moving to new AI group(s):`,
+      displaced.map((t) => `${t.hostname} (in "${t.currentGroup}")`)
+    );
+    pass2.skipped = [...(pass2.skipped || []), ...displaced];
+  }
+};
+
+// Resync Zen's empty-tab sentinel and Firefox's cached tab indices after raw
+// `tabsContainer.insertBefore` moves (skip-domains / dissolve / moveUngroupedToTop)
+// so gBrowser.handleTabMove snapshots accurate previous indices and first-attempt
+// tab drags work reliably (avoids Windows "sticky-drag" symptom).
+const settleTabList = (stage = "tab-list settle") => {
+  try {
+    window.gZenWorkspaces?.makeSureEmptyTabIsFirst?.();
+    window.gBrowser?.tabContainer?._invalidateCachedTabs?.();
+    window.gZenWorkspaces?.updateTabsContainers?.();
+    void window.gBrowser?.tabs?.length;
+  } catch (e) {
+    console.warn(`${LOG} ${stage} failed (non-fatal):`, e);
+  }
 };
 
 export const handleOrganizeClick = async () => {
@@ -130,11 +189,14 @@ export const handleOrganizeClick = async () => {
   // Read AI engine + new-group behavior up-front so the Pass 1 diagnostic table
   // below can show the action that would follow given the current mode.
   const aiEngine = getAIEngine();
-  // Read the new-group behavior for any AI engine — local now also supports
-  // fresh-categories / identify-only (clustering into hostname-named groups).
-  // The other behaviors (auto-add / always-add / prompt) imply LLM-style
-  // semantic naming and are no-ops on local; we just fall through to the
-  // existing-only path in that case.
+  // Read the new-group behavior for any AI engine. Local supports ALL of
+  // these now, not just fresh-categories / identify-only: TIDY_FUSION
+  // (modules/ai.mjs) lets the local engine cluster leftover tabs into new
+  // groups too, so "auto-add" / "prompt" / "transient" are no longer
+  // Ollama-only semantics — see the showModal gating (still engine-aware:
+  // Local's existing-group rule growth stays silent per README.md, only
+  // actual new-group creation gets the preview) and the stickiness filter
+  // (fully engine-agnostic) below.
   const newGroupBehavior = aiEngine !== "off" ? getAINewGroupBehavior() : "";
   const isFreshMode = newGroupBehavior === "fresh-categories";
   const isIdentifyOnly = newGroupBehavior === "identify-only";
@@ -216,10 +278,23 @@ export const handleOrganizeClick = async () => {
       console.log(`${LOG} Pass 1 apply skipped — ${newGroupBehavior} mode will ${isIdentifyOnly ? "preview" : "reclassify"} all ${tabs.length} tab(s)`);
     }
 
+    const existingBehaviorForTitle = aiEngine === "ollama" ? getAIExistingBehavior() : "";
+    const titleLearningMode = getAITitleLearning();
+    const titleLearningWanted =
+      aiEngine === "ollama" &&
+      titleLearningMode !== "off" &&
+      !isIdentifyOnly &&
+      !isFreshMode &&
+      newGroupBehavior !== "prompt" &&
+      (existingBehaviorForTitle === "always-add" || newGroupBehavior === "auto-add");
+    const titleAuditGroups = titleLearningWanted ? buildTitleAuditGroups(tabs, rules) : [];
+
     // 7. Pass 2 (AI). Fresh-like modes run even when unmatched is empty — they
     // see ALL tabs and may re-cluster rule-matched ones. Other modes only fire
-    // when there's something Pass 1 couldn't place.
-    const shouldRunPass2 = aiEngine !== "off" && (isFreshLike ? tabs.length > 0 : unmatched.length > 0);
+    // when there's something Pass 1 couldn't place. Ollama title learning can
+    // also run as a rule-audit pass over tabs already inside rule groups.
+    const shouldRunPass2 = aiEngine !== "off" &&
+      (isFreshLike ? tabs.length > 0 : unmatched.length > 0 || titleAuditGroups.length > 0);
     if (shouldRunPass2) {
       const inputCount = isFreshLike ? tabs.length : unmatched.length;
       const inputLabel = isFreshLike ? "ALL eligible tab(s)" : "unmatched tab(s)";
@@ -243,33 +318,11 @@ export const handleOrganizeClick = async () => {
             const t0 = performance.now();
             if (isFreshLike) {
               pass2 = await runPass2OllamaFresh(tabs);
+            } else if (unmatched.length === 0) {
+              pass2 = { assignedToExisting: [], newGroups: [], skipped: [] };
             } else {
               pass2 = await runPass2Ollama(unmatched, rules);
-              // Stickiness for rule-considering modes: don't let the AI
-              // pull a tab OUT of a user-organized group INTO a brand-new
-              // AI-invented category. Reclassifying into an EXISTING group
-              // (assignedToExisting) is still allowed — that's the wand
-              // correcting wrong placement. Fresh / identify-only opt out
-              // of this by design (those modes are full re-orgs).
-              if (pass2.newGroups?.length) {
-                const displaced = [];
-                for (const g of pass2.newGroups) {
-                  const stays = [];
-                  for (const t of g.tabs) {
-                    if (t.currentGroup) displaced.push(t);
-                    else stays.push(t);
-                  }
-                  g.tabs = stays;
-                }
-                pass2.newGroups = pass2.newGroups.filter((g) => g.tabs.length > 0);
-                if (displaced.length > 0) {
-                  console.log(
-                    `${LOG} stickiness: kept ${displaced.length} already-grouped tab(s) in place rather than moving to new AI group(s):`,
-                    displaced.map((t) => `${t.hostname} (in "${t.currentGroup}")`)
-                  );
-                  pass2.skipped = [...(pass2.skipped || []), ...displaced];
-                }
-              }
+              applyStickiness(pass2);
             }
             console.log(`${LOG} Ollama Pass 2 took ${Math.round(performance.now() - t0)}ms`);
           }
@@ -313,11 +366,13 @@ export const handleOrganizeClick = async () => {
         } else {
           // Local engine. Two sub-paths:
           //   - fresh-categories / identify-only: cluster ALL eligible tabs
-          //     into new groups (ignores rules). This is the ONLY Local mode
-          //     that creates new groups.
-          //   - auto-add / transient (or any other value): existing-only fit.
-          //     The dropdown's choice between auto-add vs transient feeds
-          //     getAIExistingBehavior() to decide whether the rule grows.
+          //     into new groups (ignores rules).
+          //   - auto-add / transient (or any other value): existing-group fit
+          //     PLUS clustering leftovers into new groups (TIDY_FUSION, see
+          //     modules/ai.mjs runPass2). The dropdown's choice between
+          //     auto-add vs transient feeds getAIExistingBehavior() to decide
+          //     whether the rule grows, and applyPass2 honors the same pref
+          //     for whether new clusters also become saved rules.
           // Soft cap: very large input sets take real time on the Local engine
           // even with chunking + dedupe. Confirm with the user before running
           // so a 3000-tab workspace doesn't ambush them. Cancellation just
@@ -342,10 +397,14 @@ export const handleOrganizeClick = async () => {
               pass2 = await runPass2Fresh(tabs);
             } else {
               pass2 = await runPass2(unmatched, rules, workspaceId);
+              applyStickiness(pass2);
             }
           }
         }
-        if (pass2.assignedToExisting.length > 0 || pass2.newGroups.length > 0) {
+        if (titleAuditGroups.length > 0) {
+          pass2.titleAuditGroups = titleAuditGroups;
+        }
+        if (pass2.assignedToExisting.length > 0 || pass2.newGroups.length > 0 || titleAuditGroups.length > 0) {
           console.log(`${LOG} Pass 2 plan: ${pass2.assignedToExisting.length} to existing group(s), ${pass2.newGroups.length} new group(s), ${pass2.skipped.length} skipped`);
           if (pass2.assignedToExisting.length > 0) {
             console.table(pass2.assignedToExisting.map((a) => ({
@@ -361,35 +420,67 @@ export const handleOrganizeClick = async () => {
             })));
           }
 
-          // Decide whether to show the Plan Mode modal:
-          //   - Plan Mode (identify-only) → always show (it IS the modal mode);
+          // Decide whether to show the preview modal:
+          //   - Preview Only (identify-only) → always show (it IS the modal mode);
           //     applies to BOTH engines (local Fresh is hostname-named so the
           //     modal lets the user rename / re-assign before applying)
-          //   - Auto-add / Always-add → show so user can veto rule mutations
-          //     before they hit the rules table. Ollama-only — those modes imply
-          //     LLM-style semantic naming.
-          //   - Transient (either) → no modal (it's just a temp move per user)
-          //   - Prompt → no modal (Zen handles per-group via its own edit modal)
-          //   - Fresh-categories → no modal (no rule mutations happen here)
+          //   - Move + Save Domain (existing-group rule growth) → Ollama-only
+          //     veto step, unchanged by TIDY_FUSION. For Local, existingBehavior
+          //     is DERIVED from the same "auto-add" pref as new-group creation
+          //     (see getAIExistingBehavior in rules.mjs) and has always applied
+          //     directly without a preview (documented in README.md) — that's
+          //     existing, reviewed-rule growth, not a new AI decision, so it
+          //     stays silent for Local.
+          //   - Preview + Save Rule → show so the user can veto NEW rule/group
+          //     creation before it hits the rules table. Historically Ollama-only;
+          //     TIDY_FUSION means the local engine can now invent new groups too
+          //     (a genuinely new, unreviewed AI decision, unlike existing-group
+          //     growth above), so it needs the same veto step — but only when
+          //     this run actually produced a new group, so a Local run that only
+          //     did existing-group work still applies directly per the
+          //     documented behavior above.
+          //   - Group Once (either) → no modal (it's just a temp move per user)
+          //   - Zen Edit Prompt → no modal (Zen handles per-group via its own edit modal)
+          //   - Fresh Rebuild → no modal (no rule mutations happen here)
           let planToApply = pass2;
           let showModal = false;
           let modalReason = "";
           if (isIdentifyOnly) {
             showModal = true;
-            modalReason = "Plan Mode";
-          } else if ((aiEngine === "ollama" || aiEngine === "deepseek") && !isFreshMode && newGroupBehavior !== "prompt") {
+            modalReason = "Preview Only";
+          } else if (!isFreshMode && newGroupBehavior !== "prompt") {
             const existingBehavior = getAIExistingBehavior();
             const flags = [];
-            if (existingBehavior === "always-add") flags.push("always-add");
-            if (newGroupBehavior === "auto-add") flags.push("auto-add");
+            if ((aiEngine === "ollama" || aiEngine === "deepseek") && existingBehavior === "always-add") {
+              flags.push("Move + Save Domain");
+            }
+            if (newGroupBehavior === "auto-add" && (aiEngine === "ollama" || aiEngine === "deepseek" || pass2.newGroups.length > 0)) {
+              flags.push("Preview + Save Rule");
+            }
             if (flags.length > 0) {
               showModal = true;
               modalReason = flags.join(" + ");
             }
           }
 
+          if (titleAuditGroups.length > 0 && aiEngine === "ollama" && !showModal) {
+            showModal = true;
+            modalReason = "title learning";
+          }
+
           if (showModal) {
-            console.debug(`${LOG} Plan Mode modal opening (${modalReason}) — user must confirm before rules mutate`);
+            if (titleLearningWanted) {
+              pass2.rulePatches = await proposeTitleTermPatches(pass2, rules, getOllamaHost(), getOllamaModel(), titleLearningMode);
+              if (pass2.rulePatches.length === 0 && pass2.assignedToExisting.length === 0 && pass2.newGroups.length === 0) {
+                showModal = false;
+                planToApply = null;
+                console.log(`${LOG} title learning audit: no title-rule proposals`);
+              }
+            }
+          }
+
+          if (showModal) {
+            console.debug(`${LOG} preview modal opening (${modalReason}) — user must confirm before applying`);
             planToApply = await showPreviewModal({
               plan: pass2,
               // "Re-assign to new" — open-ended clustering for pending tabs.
@@ -408,7 +499,10 @@ export const handleOrganizeClick = async () => {
               // Treats each kept bucket (new group or existing-target) as a
               // fake rule whose domains are its tabs' hostnames, then runs
               // Phase-3-style classification into one of those names.
-              onAssignToPlanned: async (pendingTabs, keptBuckets) => {
+              // LLM engines only (Ollama / DeepSeek): the batch classifier needs a
+              // chat model. Local can now reach this modal via auto-add, so it
+              // gets undefined here, which disables the button.
+              onAssignToPlanned: (aiEngine === "ollama" || aiEngine === "deepseek") ? async (pendingTabs, keptBuckets) => {
                 const fakeRules = keptBuckets.map((g) => ({
                   name: g.name,
                   domains: [...new Set(g.tabs.map((t) => t.hostname).filter((h) => h))],
@@ -435,14 +529,15 @@ export const handleOrganizeClick = async () => {
                   else skipped.push(pendingTabs[i]);
                 }
                 return { assignments, skipped };
-              },
+              } : undefined,
               // "Re-assign to existing" — classifies pending tabs against the
               // user's full rules table, regardless of what's currently kept
               // in the modal. Lets the user route a tab into any rule-named
-              // group (e.g., "Dev") that the AI didn't propose this run. The
-              // callback is only provided when rules actually exist — modal
-              // disables the button when undefined.
-              onAssignToExisting: rules.length > 0 ? async (pendingTabs) => {
+              // group (e.g., "Dev") that the AI didn't propose this run.
+              // LLM engines only, like onAssignToPlanned above. The callback is
+              // only provided when rules exist; the modal disables the button
+              // when undefined.
+              onAssignToExisting: (aiEngine === "ollama" || aiEngine === "deepseek") && rules.length > 0 ? async (pendingTabs) => {
                 const assignmentMap = aiEngine === "deepseek"
                   ? await classifyExistingGroupsDeepSeekBatch(
                     pendingTabs,
@@ -474,9 +569,9 @@ export const handleOrganizeClick = async () => {
 
           if (planToApply) {
             const ai = applyPass2(planToApply, workspaceId, rules);
-            console.log(`${LOG} Pass 2 applied: ${ai.movedToExisting} tab(s) → existing groups, ${ai.newGroupsCreated} new group(s), ${ai.rulesGrown} rule(s) grown, ${ai.newRulesCreated} new rule(s)`);
+            console.log(`${LOG} Pass 2 applied: ${ai.movedToExisting} tab(s) → existing groups, ${ai.newGroupsCreated} new group(s), ${ai.rulesGrown} domain rule add(s), ${ai.titleTermsGrown || 0} title term add(s), ${ai.newRulesCreated} new rule(s)`);
             // Use the filtered plan's skipped list for the post-apply cleanup
-            // (in Plan Mode, this includes tabs from un-kept groups, which
+            // (in Preview Only, this includes tabs from un-kept groups, which
             // should also get ungrouped from their pre-tidy containers).
             pass2 = planToApply;
 
@@ -496,7 +591,7 @@ export const handleOrganizeClick = async () => {
                   // Use closest() rather than parentElement — Zen often wraps
                   // a tab in an intermediate container inside the tab-group,
                   // so parentElement isn't the tab-group element directly.
-                  if (tab.closest("tab-group")) {
+                  if (closestFolderGroup(tab)) {
                     try {
                       tabsContainer.insertBefore(tab, tabsContainer.firstChild);
                       movedSkipped++;
@@ -525,22 +620,32 @@ export const handleOrganizeClick = async () => {
     const movedUp = moveUngroupedToTop(workspaceId);
     if (movedUp > 0) console.log(`${LOG} moved ${movedUp} ungrouped tab(s) to the top of the list`);
 
+    // 8b. Order rule-matched group folders by rule row order and tabs inside
+    // each rule group by pill order (skipped in fresh-like modes, which ignore rules).
+    if (!isFreshLike && isRuleOrderSortEnabled()) {
+      settleTabList("pre-order tab-index settle");
+      const ordered = applyRuleOrdering(workspaceId, rules);
+      if (ordered.groupsMoved > 0 || ordered.tabsMoved > 0) {
+        console.log(
+          `${LOG} rule-order sort: moved ${ordered.groupsMoved} group(s), reordered ${ordered.tabsMoved} tab(s) across ${ordered.groupsSorted} group(s)`
+        );
+      }
+    }
+
     // 9. Sync per-rule styling on every rule-matched group (covers groups Pass 1 didn't touch).
     const colored = syncAllGroupColors(workspaceId, rules);
     if (colored > 0) console.log(`${LOG} synced styling on ${colored} group(s) (minimal=${isMinimalStyle()})`);
 
-    // DIAGNOSTIC: detect tab-group nesting. tab-group inside another tab-group
-    // is a Zen-API bug (their tab-group system isn't designed to nest). If we
-    // ever see nested > 0, our addTabGroup call is anchoring at a tab inside
-    // an existing group and Zen ends up creating a child group.
+    // DIAGNOSTIC: detect folder tab-group nesting (ignoring Zen's split-view-group
+    // wrappers, which legitimately nest inside folder groups).
     try {
-      const allGroups = document.querySelectorAll("tab-group").length;
-      const nestedGroups = document.querySelectorAll("tab-group tab-group").length;
+      const allGroups = document.querySelectorAll(FOLDER_GROUP_SELECTOR).length;
+      const nestedSelector = `${FOLDER_GROUP_SELECTOR} ${FOLDER_GROUP_SELECTOR}`;
+      const nestedGroups = document.querySelectorAll(nestedSelector).length;
       if (nestedGroups > 0) {
         console.warn(`${LOG} ⚠ NESTED TAB-GROUPS DETECTED: ${nestedGroups} group(s) inside other groups (total ${allGroups}). This is the "subgroup" bug — investigating anchor points for gBrowser.addTabGroup.`);
-        // Log each nested pair so we can identify which groups are the parent/child.
-        for (const inner of document.querySelectorAll("tab-group tab-group")) {
-          const parent = inner.parentElement?.closest("tab-group");
+        for (const inner of document.querySelectorAll(nestedSelector)) {
+          const parent = closestFolderGroup(inner.parentElement);
           console.warn(`  nested: "${inner.getAttribute("label") || "(unlabeled)"}" inside "${parent?.getAttribute("label") || "(unlabeled)"}"`);
         }
       }
@@ -548,20 +653,7 @@ export const handleOrganizeClick = async () => {
       console.error(`${LOG} nesting diagnostic failed:`, e);
     }
 
-    // Tab-list settle: after raw `tabsContainer.insertBefore(...)` moves used
-    // by skip-domain parking / strict-mode ejection / moveUngroupedToTop, the
-    // gBrowser's internal `_tPos` cache and the workspace tab-container state
-    // are out of sync with the DOM. Symptom: the first drag attempt on any
-    // sorted tab is silently dropped — second attempt works because some
-    // intervening event resync the bookkeeping. Trigger that resync explicitly.
-    try {
-      window.gZenWorkspaces?.updateTabsContainers?.();
-      // Force gBrowser to rebuild its position cache by reading .tabs (which
-      // some Firefox versions invalidate via the getter; harmless if not).
-      void window.gBrowser?.tabs?.length;
-    } catch (e) {
-      console.warn(`${LOG} tab-list settle failed (non-fatal):`, e);
-    }
+    settleTabList();
   } finally {
     console.groupEnd();
   }

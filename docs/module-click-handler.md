@@ -24,31 +24,39 @@ The function the toolbar button invokes. Sequences all the passes.
 8.  console.groupCollapsed(...)       — dry-run logging
 9.  applyPass1(byGroup, ws, rules)    — execute moves (skipped in fresh-like AI modes)
 10. strict-rule ejection              — if strict-rules pref is on, eject any
-                                        unmatched tab still in a rule-named group
+                                        tab unmatched by URL/title rules that is
+                                        still in a rule-named group
                                         via moveTabsToTop
 11. getAIEngine() === "off" ? skip Pass 2 : continue
 12. setButtonThinking(true)           — start wand pulse animation
 13. runPass2()                        — branches on engine:
-       "local"  → ai.mjs runPass2()       (existing groups only)
+       "local"  → ai.mjs runPass2()       (existing groups or simple new groups)
        "ollama" → ollama.mjs runPass2Ollama() OR runPass2OllamaFresh()
                   depending on ai-new-group-behavior
-14. Plan Mode gate (if applicable):
-       getAINewGroupBehavior() in ("identify-only", "auto-add",
-       "always-add" with new groups) → showPreviewModal(plan)
-       Modal returns the user-edited plan. Apply waits for confirmation.
+14. Preview gate (if applicable):
+       Preview Only always opens showPreviewModal(plan). Ollama rule-mutating
+       flows (Move + Save Domain existing rules and/or Preview + Save Rule new rules) also open it
+       so the user can approve rule changes first. If AI title learning is
+       enabled, reviewed T chips are attached here before the modal opens; this
+       can also open an audit-only modal for tabs already sitting in rule-named
+       groups. Modal returns the user-edited plan. Apply waits for confirmation.
 15. applyPass2(plan, ws, rules)       — execute moves; create new groups;
                                         optionally grow rules array
 16. (fresh-categories mode) dissolve any group with zero tabs after rebuild
-17. moveUngroupedToTop(ws)            — anything left ungrouped goes to top
-18. syncAllGroupColors(ws, rules)     — push colors onto ALL rule-matched groups
-19. logNestingDiagnostic()            — warn if any tab-group ended up nested
+    setButtonThinking(false)          — restore wand in Pass 2's finally block
+17. moveUngroupedToTop(ws)            — ungrouped tabs + ungrouped split views go to top
+18. applyRuleOrdering(ws, rules)      — if !isFreshLike && isRuleOrderSortEnabled(),
+                                        settles tab indices then orders rule-matched
+                                        folders by rule row order and tabs inside each
+                                        rule group by chip order
+19. syncAllGroupColors(ws, rules)     — push colors onto ALL rule-matched groups
+20. logNestingDiagnostic()            — warn if any tab-group ended up nested
                                         (a Zen DOM-API edge case)
-20. gZenWorkspaces.updateTabsContainers() + read gBrowser.tabs.length
+21. gZenWorkspaces.updateTabsContainers() + read gBrowser.tabs.length
                                       — tab-list settle: rebuild Firefox's _tPos
                                         cache so the first drag attempt on a
                                         sorted tab works (avoids Windows
                                         "sticky-drag" symptom).
-21. setButtonThinking(false)          — restore wand
 22. console.groupEnd()
 ```
 

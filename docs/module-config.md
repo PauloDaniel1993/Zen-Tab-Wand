@@ -11,10 +11,13 @@ Holds every magic value the rest of the codebase references. No runtime state, n
 | `CONFIG` | object | Pref names, IDs, polling intervals, chrome:// URLs, AI-tuning constants |
 | `ZEN_UNSET_LABEL` | string | U+200B placeholder Zen uses for new unnamed tab-groups |
 | `isUnsetLabel(label)` | fn | Detects an unnamed group |
+| `FOLDER_GROUP_SELECTOR` | string | `"tab-group:not([split-view-group])"` — excludes Zen's split-view wrapper groups from folder-group queries |
+| `closestFolderGroup(el)` | fn | `el?.closest?.(FOLDER_GROUP_SELECTOR) \|\| null` |
 | `DEFAULT_RULES` | array | Hardcoded fallback if rules.json + pref are both missing/malformed |
 | `PRESET_COLORS` | array | The 9 Zen palette colors + hex fallback for picker swatches |
 | `ZEN_COLOR_NAMES` | Set | Set of valid Zen color names for fast lookup |
 | `HEX_BY_NAME` | Map | name → hex (overwritten at runtime by `color-picker.mjs` with live theme values) |
+| `GRADIENT_STYLES` / `DEFAULT_GRADIENT_STYLE` | object / string | Maps stored gradient-style pref values to CSS gradient builders. Default is `"left-right"`. |
 | `isValidHex(s)` | fn | true for `#abc` or `#abcdef` |
 | `isZenColorName(s)` | fn | true if `s` is one of Zen's 9 palette names |
 | `bgForName(name)` | fn | CSS `var(--tab-group-color-name, fallback-hex)` string for swatches |
@@ -32,7 +35,11 @@ RULES_PREF                    // string pref holding the JSON-encoded rules arra
 SKIP_DOMAINS_PREF             // string pref holding the JSON-encoded skip-domains array
 MINIMAL_STYLE_PREF            // bool pref for the address-bar styling toggle
 STRICT_RULES_PREF             // bool pref — eject unmatched tabs from rule-named groups
+SORT_BY_RULE_ORDER_PREF       // bool pref (default true) — sort folders by rule rows & tabs by chip order
+MATCH_MODE_PREF               // string: url-only | title-only | url-then-title | title-then-url
+GRADIENT_STYLE_PREF           // string: left-right | right-left | top-bottom | bottom-top | diagonal-down | diagonal-up | radial
 AI_ENGINE_PREF                // string: "" | "local" | "ollama"
+AI_TITLE_LEARNING_PREF        // string: off | review-save-simple | review-save-complex
 AI_EXISTING_BEHAVIOR_PREF     // "always-add" | "transient"
 AI_NEW_GROUP_BEHAVIOR_PREF    // "auto-add" | "transient" | "prompt" | "fresh-categories" | "identify-only"
 AI_OLLAMA_HOST_PREF           // string, default http://localhost:11434
@@ -40,6 +47,7 @@ AI_OLLAMA_MODEL_PREF          // string, default qwen2.5:1.5b
 AI_OLLAMA_WARMUP_PREF         // bool, default true
 RULES_URL                     // chrome:// path to rules.json (legacy fallback)
 CSS_URL                       // chrome:// path to userChrome.css (fetched into prefs scope)
+DONATE_URL                    // PayPal support link used by the settings top-bar button
 BUTTON_ID                     // toolbar wand button DOM id ("tab-wand-button")
 COMMAND_ID                    // XUL command id for the button
 MOD_ID                        // "zen-tab-wand" — kept for historical/debug use;
