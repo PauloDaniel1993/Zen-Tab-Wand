@@ -28,10 +28,6 @@ const DEEPSEEK_PAGE_CONTEXT_CHARS = 6000;
 const pageContextCharsFor = (label) =>
   label === "DeepSeek" ? DEEPSEEK_PAGE_CONTEXT_CHARS : DEFAULT_PAGE_CONTEXT_CHARS;
 
-// Re-export the transport surface that callers outside this module still need
-// (click-handler imports normalizeOllamaHost / checkOllamaReady / warmupOllama /
-// reportOllamaError). Keeps the public API of "the Ollama module" stable even
-// though the implementation is now split.
 // Re-exported so click-handler can import these from here instead of ollama-transport.mjs directly.
 export {
   normalizeOllamaHost,
@@ -406,7 +402,9 @@ export const unifiedClassifyOllama = async (
     console.log(`${LOG} Ollama: deduplicated ${unmatched.length} tabs → ${deduped.length} unique`);
   }
 
-  // Each fetch has its own 3s timeout; any failure returns "" so it falls back to title-only context.
+  // Fetch page snippets in parallel. Each is bounded by its own 5s timeout,
+  // and any failure (auth, timeout, non-HTML, no meta tag) returns "" so the
+  // tab just falls back to title-only context — never blocks classification.
   const t0 = performance.now();
   const snippets = await Promise.all(deduped.map((t) => {
     const url = t.url || "";

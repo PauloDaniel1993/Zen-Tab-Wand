@@ -47,6 +47,60 @@ const SNIPPET_MAX_CHARS = 1800;
 const SNIPPET_FETCH_TIMEOUT_MS = 5000;
 const SNIPPET_HTML_MAX_CHARS = 300000;
 const SNIPPET_BODY_TEXT_MAX_CHARS = 1100;
+const SNIPPET_CONCURRENCY = 6;
+const SNIPPET_HOST_INTERVAL_MS = 500;
+const SNIPPET_QUEUE_TIMEOUT_MS = 15000;
+const SNIPPET_CACHE_TTL_MS = 5 * 60 * 1000;
+const snippetCache = new Map();
+const snippetPending = new Map();
+const snippetHostCooldown = new Map();
+const snippetHostNextStart = new Map();
+const snippetActiveHosts = new Set();
+const snippetQueue = [];
+let snippetActiveCount = 0;
+let snippetWakeTimer = null;
+
+// Optional context must not flood a site or hold sorting up indefinitely.
+// Schedule independent hosts fairly, serialize each host, and abandon queued
+// reads after 15s so the classifier can still use the original title and URL.
+const pumpSnippetQueue = () => {
+  clearTimeout(snippetWakeTimer);
+  snippetWakeTimer = null;
+  const now = Date.now();
+  for (let i = 0; i < snippetQueue.length;) {
+    const job = snippetQueue[i];
+    if (job.deadline <= now || (snippetHostCooldown.get(job.host) || 0) > now) {
+      snippetQueue.splice(i, 1);
+      job.resolve("");
+      continue;
+    }
+    if (snippetActiveCount >= SNIPPET_CONCURRENCY || snippetActiveHosts.has(job.host) ||
+        (snippetHostNextStart.get(job.host) || 0) > now) {
+      i++;
+      continue;
+    }
+    snippetQueue.splice(i, 1);
+    snippetActiveCount++;
+    snippetActiveHosts.add(job.host);
+    snippetHostNextStart.set(job.host, now + SNIPPET_HOST_INTERVAL_MS);
+    fetchSnippetNow(job.url, job.maxChars, job.host).then(job.resolve, () => job.resolve("")).finally(() => {
+      snippetActiveCount--;
+      snippetActiveHosts.delete(job.host);
+      pumpSnippetQueue();
+    });
+  }
+  if (snippetQueue.length) {
+    let wakeAt = Math.min(...snippetQueue.map(job => job.deadline));
+    if (snippetActiveCount < SNIPPET_CONCURRENCY) {
+      for (const job of snippetQueue) {
+        if (!snippetActiveHosts.has(job.host)) {
+          wakeAt = Math.min(wakeAt, snippetHostNextStart.get(job.host) || now);
+        }
+      }
+    }
+    snippetWakeTimer = setTimeout(pumpSnippetQueue, Math.max(1, wakeAt - Date.now()));
+  }
+};
 
 // Minimal HTML entity decoder — covers the entities that appear in meta tags.
 const decodeHtmlEntities = (s) => s
@@ -270,10 +324,7 @@ const extractSnippetFromHtml = (html, maxChars = SNIPPET_MAX_CHARS) => {
 
 // Returns "" on any failure (404, timeout, network error, non-HTML response,
 // no usable meta tag). Caller treats empty as "no snippet, fall back to title".
-export const fetchPageSnippet = async (url, { maxChars = SNIPPET_MAX_CHARS } = {}) => {
-  if (!url) return "";
-  if (!url.startsWith("http://") && !url.startsWith("https://")) return "";
-
+const fetchSnippetNow = async (url, maxChars, host) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SNIPPET_FETCH_TIMEOUT_MS);
   try {
@@ -282,7 +333,18 @@ export const fetchPageSnippet = async (url, { maxChars = SNIPPET_MAX_CHARS } = {
       credentials: "include", // send the user's cookies so authed pages return real content
       headers: { Accept: "text/html,application/xhtml+xml" },
     });
-    if (!res.ok) return "";
+    if (res.status === 429 || res.status === 403) {
+      const retryAfter = (res.headers.get("retry-after") || "").trim();
+      const retryAt = /^\d+$/.test(retryAfter)
+        ? Date.now() + Number(retryAfter) * 1000
+        : Date.parse(retryAfter);
+      const minimumDelay = res.status === 403 ? SNIPPET_CACHE_TTL_MS : 60000;
+      snippetHostCooldown.set(host, Math.max(Date.now() + minimumDelay, Number.isFinite(retryAt) ? retryAt : 0));
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return "";
+    }
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     if (!ct.includes("html")) return "";
     const html = (await res.text()).slice(0, SNIPPET_HTML_MAX_CHARS);
@@ -292,6 +354,33 @@ export const fetchPageSnippet = async (url, { maxChars = SNIPPET_MAX_CHARS } = {
   } finally {
     clearTimeout(timer);
   }
+};
+
+export const fetchPageSnippet = async (url, { maxChars = SNIPPET_MAX_CHARS } = {}) => {
+  let parsedUrl;
+  try { parsedUrl = new URL(url); } catch { return ""; }
+  if (!["http:", "https:"].includes(parsedUrl.protocol)) return "";
+  parsedUrl.hash = "";
+  const requestUrl = parsedUrl.href;
+  const host = parsedUrl.hostname.toLowerCase();
+  const key = `${maxChars}\u0000${requestUrl}`;
+  const now = Date.now();
+  const cached = snippetCache.get(key);
+  if (cached && cached.expires > now) return cached.value;
+  if (cached) snippetCache.delete(key);
+  if ((snippetHostCooldown.get(host) || 0) > now) return "";
+  if (snippetPending.has(key)) return snippetPending.get(key);
+
+  const request = new Promise(resolve => {
+    snippetQueue.push({ url: requestUrl, maxChars, host, deadline: now + SNIPPET_QUEUE_TIMEOUT_MS, resolve });
+  }).then(value => {
+    if (snippetCache.size >= 1000) snippetCache.delete(snippetCache.keys().next().value);
+    snippetCache.set(key, { value, expires: Date.now() + (value ? SNIPPET_CACHE_TTL_MS : 30000) });
+    return value;
+  }).finally(() => snippetPending.delete(key));
+  snippetPending.set(key, request);
+  pumpSnippetQueue();
+  return request;
 };
 
 /**
@@ -313,6 +402,12 @@ export const fetchPageSnippet = async (url, { maxChars = SNIPPET_MAX_CHARS } = {
  * current placement disagrees with the rules. Filters out: pinned, empty (placeholder),
  * glance, essential, and tabs from other workspaces.
  */
+export const isGroupableTab = (tab, workspaceId = null) => {
+  if (!tab?.isConnected || tab.pinned || tab.hasAttribute("pinned")) return false;
+  if (workspaceId && tab.getAttribute("zen-workspace-id") !== workspaceId) return false;
+  return !["zen-empty-tab", "zen-glance-tab", "zen-essential"].some(name => tab.hasAttribute(name));
+};
+
 export const getEligibleTabs = () => {
   const workspaceId = window.gZenWorkspaces?.activeWorkspace;
   if (!workspaceId || typeof gBrowser === "undefined" || !gBrowser.tabs) {
@@ -320,15 +415,7 @@ export const getEligibleTabs = () => {
   }
 
   const tabs = Array.from(gBrowser.tabs)
-    .filter((tab) => {
-      if (!tab?.isConnected) return false;
-      if (tab.getAttribute("zen-workspace-id") !== workspaceId) return false;
-      if (tab.pinned) return false;
-      if (tab.hasAttribute("zen-empty-tab")) return false;
-      if (tab.hasAttribute("zen-glance-tab")) return false;
-      if (tab.hasAttribute("zen-essential")) return false;
-      return true;
-    })
+    .filter((tab) => isGroupableTab(tab, workspaceId))
     .map((tab, idx) => {
       const url = getTabUrl(tab);
       const currentGroupEl = closestFolderGroup(tab);

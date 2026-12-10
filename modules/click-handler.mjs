@@ -4,8 +4,9 @@
 
 import { CONFIG, FOLDER_GROUP_SELECTOR, LOG, BUILD_VERSION, closestFolderGroup } from "./config.mjs";
 // (CONFIG is used inside the click pipeline for thresholds, pref names, and DOM ids.)
-import { loadRules, readSkipDomainsPref, isMinimalStyle, isStrictRulesEnforced, isRuleOrderSortEnabled, getAIEngine, getOllamaHost, getOllamaModel, getDeepSeekBaseUrl, getDeepSeekApiKey, getDeepSeekModel, getAINewGroupBehavior, getAIExistingBehavior, getAITitleLearning } from "./rules.mjs";
+import { loadRules, isMinimalStyle, isStrictRulesEnforced, isRuleOrderSortEnabled, getAIEngine, getOllamaHost, getOllamaModel, getDeepSeekBaseUrl, getDeepSeekApiKey, getDeepSeekModel, getAINewGroupBehavior, getAIExistingBehavior, getAITitleLearning } from "./rules.mjs";
 import { getEligibleTabs } from "./tabs.mjs";
+import { completeGroupingPlan } from "./complete-grouping.mjs";
 import {
   applyRuleOrdering,
   consolidateDuplicateGroups,
@@ -15,7 +16,7 @@ import {
   moveUngroupedToTop,
   syncAllGroupColors,
 } from "./groups.mjs";
-import { runPass1, applyPass1, matchesDomain } from "./pass1.mjs";
+import { runPass1, applyPass1 } from "./pass1.mjs";
 import { runPass2, runPass2Fresh, applyPass2 } from "./ai.mjs";
 import { checkOllamaReady, reportOllamaError, normalizeOllamaHost, runPass2Ollama, runPass2OllamaFresh, classifyExistingGroupsBatch, proposeTitleTermPatches } from "./ollama.mjs";
 import { checkDeepSeekReady, reportDeepSeekError, normalizeDeepSeekBaseUrl, runPass2DeepSeek, runPass2DeepSeekFresh, classifyExistingGroupsDeepSeekBatch } from "./deepseek.mjs";
@@ -160,28 +161,9 @@ export const handleOrganizeClick = async () => {
     return;
   }
 
-  // 4b. Handle skip-domains. Tabs whose hostname matches any skip pattern get
-  // ejected from any current group and parked at the top of the workspace,
-  // then excluded from the rest of the pipeline (Pass 1 + Pass 2). The skip
-  // list is authoritative — re-applied on every click, so manually moving a
-  // skipped tab into a group is reverted on the next tidy.
-  const skipPatterns = readSkipDomainsPref();
-  let tabs = allTabs;
-  if (skipPatterns.length > 0) {
-    const skipped = allTabs.filter((t) =>
-      skipPatterns.some((p) => matchesDomain(t.hostname, p))
-    );
-    if (skipped.length > 0) {
-      const moved = moveTabsToTop(skipped.map((s) => s._tab), workspaceId);
-      console.log(`${LOG} skip-domains: parked ${moved} tab(s) at the top of the workspace`);
-      const skippedSet = new Set(skipped);
-      tabs = allTabs.filter((t) => !skippedSet.has(t));
-    }
-  }
-  if (tabs.length === 0) {
-    console.log(`${LOG} no non-skipped eligible tabs in workspace ${workspaceId}`);
-    return;
-  }
+  // User preference: group every regular tab. Pinned/essential and temporary
+  // tabs are excluded by getEligibleTabs; domain exclusions do not park tabs.
+  const tabs = allTabs;
 
   // 5. Pass 1 matching + diagnostic logging.
   const { assignments, byGroup, unmatched, alreadyCorrect } = runPass1(tabs, rules);
@@ -306,6 +288,7 @@ export const handleOrganizeClick = async () => {
       setButtonThinking(true);
       try {
         let pass2;
+        let completeGrouping = true;
         if (aiEngine === "ollama") {
           const host = getOllamaHost();
           const model = getOllamaModel();
@@ -390,6 +373,7 @@ export const handleOrganizeClick = async () => {
               console.log(`${LOG} Pass 2 cancelled by user (soft cap at ${CONFIG.AI_LOCAL_CONFIRM_THRESHOLD})`);
               pass2 = { assignedToExisting: [], newGroups: [], skipped: localInput };
               cancelled = true;
+              completeGrouping = false;
             }
           }
           if (!cancelled) {
@@ -400,6 +384,10 @@ export const handleOrganizeClick = async () => {
               applyStickiness(pass2);
             }
           }
+        }
+        if (completeGrouping) {
+          pass2 = completeGroupingPlan(pass2, isFreshLike ? tabs : unmatched, { fresh: isFreshLike });
+          if (pass2.fallbackCount) console.log(`${LOG} planned ${pass2.fallbackCount} unclassified tab(s) for Other Tabs`);
         }
         if (titleAuditGroups.length > 0) {
           pass2.titleAuditGroups = titleAuditGroups;

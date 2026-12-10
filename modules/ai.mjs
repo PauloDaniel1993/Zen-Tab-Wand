@@ -14,7 +14,7 @@ import {
   getAINewGroupBehavior,
   getLocalAIBatchSize,
 } from "./rules.mjs";
-import { getTabTitle, fetchPageSnippet } from "./tabs.mjs";
+import { getTabTitle, fetchPageSnippet, isGroupableTab } from "./tabs.mjs";
 import { findExistingGroup, expandIfCollapsed, applyGroupColor, findSafeInsertAnchor } from "./groups.mjs";
 import { showToast } from "./ui-toast.mjs";
 // Math/naming primitives live in dedupe.mjs — a standalone leaf both this file
@@ -684,9 +684,13 @@ export const runPass2Fresh = async (tabs) => {
     `${LOG} Local Fresh: ${tabs.length} tab(s) → ${reps.length} unique hostname(s), batchSize=${batchSize}, chunking=${useChunking}`
   );
 
-  // Fetch page snippets (og:type, og:site_name, h1, description) so the embedder gets
-  // real page context, not just the bare title. fetchPageSnippet has its own 3s
-  // timeout per request; fired in parallel, slow ones drop to "" silently.
+  // Fetch page snippets for each unique hostname so the embedding model has
+  // real page context — og:type, og:site_name, h1, description — not just the
+  // bare title. This is the same enriched signal block we feed to Ollama, and
+  // it produces noticeably better clusters on Local since the embedder gets
+  // semantic content beyond just the homepage-style title pattern.
+  // Bounded parallel: fetchPageSnippet has its own 5s timeout per request; we
+  // fire them all in parallel and let the slow ones drop to "" silently.
   const snippetT0 = performance.now();
   const snippets = await Promise.all(reps.map((t) => {
     const url = t.url || "";
@@ -928,6 +932,7 @@ export const applyPass2 = (pass2Result, workspaceId, rules) => {
 
   // 1. Move tabs into existing rule-matched groups.
   for (const a of pass2Result.assignedToExisting) {
+    if (!isGroupableTab(a.tabInfo?._tab, workspaceId)) continue;
     const groupEl = findExistingGroup(a.groupName, workspaceId);
     if (!groupEl?.isConnected) continue;
     try {
@@ -947,7 +952,8 @@ export const applyPass2 = (pass2Result, workspaceId, rules) => {
 
   // 2. Create new groups from each cluster.
   for (const cluster of pass2Result.newGroups) {
-    const tabs = cluster.tabs.map((t) => t._tab).filter((t) => t?.isConnected);
+    const eligibleInfos = cluster.tabs.filter(t => isGroupableTab(t._tab, workspaceId));
+    const tabs = eligibleInfos.map(t => t._tab);
     if (tabs.length === 0) continue;
 
     const color = pickAvailableColor(usedColors);
@@ -968,8 +974,9 @@ export const applyPass2 = (pass2Result, workspaceId, rules) => {
       applyGroupColor(newGroup, color);
 
       if (newGroupBehavior === "auto-add") {
-        // Include the chosen color so syncAllGroupColors keeps it on future tidy-clicks.
-        const hostnames = [...new Set(cluster.tabs.map((t) => t.hostname).filter((h) => h))];
+        // Build a rule from the cluster's hostnames, including the chosen color
+        // so syncAllGroupColors on future tidy-clicks keeps the same color.
+        const hostnames = [...new Set(eligibleInfos.map((t) => t.hostname).filter((h) => h))];
         if (hostnames.length > 0 && !rules.some((r) => r.name === cluster.name)) {
           rules.push({
             name: cluster.name,

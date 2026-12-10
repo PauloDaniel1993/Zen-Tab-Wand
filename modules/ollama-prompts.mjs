@@ -60,7 +60,9 @@ Guidelines:
 - Use short, clear category names in Title Case (1-3 words)
 - Group tabs together when they share a clear topic, type of site, or purpose
 - A single tab can be its own category if it's clearly its own topic
-- Put tabs that have no meaningful category in "skipped"
+- Assign EVERY tab exactly once. Never omit a tab or leave it ungrouped.
+- If context is unavailable, use its title and hostname. Use "Other Tabs" only when no meaningful category can be inferred.
+- Keep "skipped" empty.
 
 Tabs:
 ${renderTabList(leftover, snippets)}
@@ -69,9 +71,10 @@ Output ONLY a JSON object with this exact shape:
 {
   "groups": [
     {"name": "Gaming", "tabs": [0, 3]},
-    {"name": "Recipes", "tabs": [1]}
+    {"name": "Recipes", "tabs": [1]},
+    {"name": "Other Tabs", "tabs": [2, 4]}
   ],
-  "skipped": [2, 4]
+  "skipped": []
 }`;
 
 // ─── Unified (Phase 4b: single-call classify + invent) ───────────────────────
@@ -92,14 +95,14 @@ For every tab, infer the real page context first: what the page is about, what k
 For each tab, pick a single label that is one of:
 - One of the existing labels listed (matched exactly)
 - A short new label of your choosing (1-3 words, plain Title Case)
-- "skipped" if the tab really doesn't fit with anything
+- "Other Tabs" only if no meaningful label can be inferred
 
 Guidance:
 - Do not classify from hostname alone when Page context shows a clearer topic, task, or page type.
-- Use an existing label only when the tab is the SAME KIND of thing as that label's example domains — same service, same provider, or a near-equivalent substitute. The example domains define what the label means. Do NOT use an existing label as a generic catch-all because its name sounds related. If no existing label closely fits, create a new label or "skipped".
+- Use an existing label only when the tab is the SAME KIND of thing as that label's example domains — same service, same provider, or a near-equivalent substitute. The example domains define what the label means. If no existing label closely fits, create a new label.
 - Several tabs about the same topic should share the SAME label. For example, three different gaming sites (news, marketplace, ranking) all belong under ONE shared label.
-- Aim for at most 1-2 new labels per batch. Broad buckets beat narrow ones.
-- A new label that covers only one tab is unusual — only pick one if that tab is clearly its own distinct topic with no siblings here.
+- Prefer broad labels, but add as many as needed to meaningfully classify EVERY tab. Single-tab groups are allowed.
+- Assign EVERY tab exactly once. Never omit a tab, use "none", or use "skipped". Missing page context is not a reason to skip it.
 - Do not echo the tab's title or hostname as the label.
 - Do not include any of these words in the label: "new", "category", "label", "topic", "skipped".
 
@@ -130,11 +133,11 @@ Guidelines:
 - When multiple tabs share a [type:] or describe the same underlying activity, they belong in the same category even if their hostnames differ.
 - Pick short, broad category names (1-3 words, Title Case).
 - Aim for a small total number of categories — broad buckets beat narrow ones. Most workspaces have 3-6 categories total.
-- A category should have at least 2 tabs. Single-tab categories are usually wrong.
-- Use "skipped" for tabs that genuinely don't belong with anything.
+- Single-tab categories are allowed when a tab has a distinct topic.
+- Assign EVERY tab exactly once. Never omit a tab or use "skipped"/"none". If context is unavailable, use the title and hostname; use "Other Tabs" only when no meaningful category can be inferred.
 - Do not echo a tab's title or hostname as a category name.
 
-Output ONLY a JSON object mapping each tab number (string key) to the chosen category name or "skipped".`;
+Output ONLY a JSON object mapping every tab number (string key) to its chosen category name.`;
 
 // ─── Merge (Phase 4b polish: consolidate over-specialized categories) ────────
 //
