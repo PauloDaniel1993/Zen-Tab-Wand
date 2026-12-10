@@ -26,6 +26,12 @@ import {
   buildMergePrompt,
 } from "./ollama-prompts.mjs";
 
+const DEFAULT_PAGE_CONTEXT_CHARS = 1800;
+const DEEPSEEK_PAGE_CONTEXT_CHARS = 6000;
+
+const pageContextCharsFor = (label) =>
+  label === "DeepSeek" ? DEEPSEEK_PAGE_CONTEXT_CHARS : DEFAULT_PAGE_CONTEXT_CHARS;
+
 // Re-export the transport surface that callers outside this module still need
 // (click-handler imports normalizeOllamaHost / checkOllamaReady / warmupOllama /
 // reportOllamaError). Keeps the public API of "the Ollama module" stable even
@@ -45,7 +51,7 @@ const stripMetaPrefix = (s) => s
   .trim();
 
 const fetchSnippetsForTabs = async (tabs, label = "Ollama") => {
-  const maxChars = label === "DeepSeek" ? 3200 : 1800;
+  const maxChars = pageContextCharsFor(label);
   const t0 = performance.now();
   const snippets = await Promise.all((tabs || []).map((t) => {
     const url = t.url || "";
@@ -209,7 +215,7 @@ export const unifiedClassifyOllama = async (
   const snippets = await Promise.all(deduped.map((t) => {
     const url = t.url || "";
     if (!url.startsWith("http://") && !url.startsWith("https://")) return "";
-    return fetchPageSnippet(url, { maxChars: label === "DeepSeek" ? 3200 : 1800 });
+    return fetchPageSnippet(url, { maxChars: pageContextCharsFor(label) });
   }));
   const hit = snippets.filter((s) => s).length;
   console.log(`${LOG} Ollama: fetched page snippets for ${hit}/${deduped.length} tab(s) in ${Math.round(performance.now() - t0)}ms`);
@@ -477,7 +483,7 @@ export const runPass2OllamaFresh = async (
     const snippets = await Promise.all(deduped.map((t) => {
       const url = t.url || "";
       if (!url.startsWith("http://") && !url.startsWith("https://")) return "";
-      return fetchPageSnippet(url, { maxChars: label === "DeepSeek" ? 3200 : 1800 });
+      return fetchPageSnippet(url, { maxChars: pageContextCharsFor(label) });
     }));
     const hit = snippets.filter((s) => s).length;
     console.log(`${LOG} Ollama fresh: fetched snippets for ${hit}/${deduped.length} tab(s) in ${Math.round(performance.now() - t0)}ms`);

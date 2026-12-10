@@ -228,7 +228,7 @@ const extractSnippetFromHtml = (html, maxChars = SNIPPET_MAX_CHARS) => {
         firstMeta(doc, ['meta[name="keywords"]']) ||
         jsonLdValue(jsonLd, ["keywords", "articleSection", "genre"]);
       const headings = collectHeadings(doc);
-      const bodyMaxChars = Math.max(SNIPPET_BODY_TEXT_MAX_CHARS, Math.min(2200, maxChars - 700));
+      const bodyMaxChars = Math.max(SNIPPET_BODY_TEXT_MAX_CHARS, Math.min(5200, maxChars - 700));
       const context = collectVisibleText(doc, bodyMaxChars);
 
       const parts = [];
